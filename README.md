@@ -1,8 +1,21 @@
 # Campus Ride Matching Backend
 
+Latest handoff: [Week 6](docs/Week6.md). Runbook: [Operations_Week6.md](docs/Operations_Week6.md).
+
+Run the local demonstration with `make` then `python3 tools/demo.py --serve`; open http://127.0.0.1:5173. The C backend executes the workflow using a temporary database. Run the reference-sized load check with `python3 tools/reference_load.py`.
+
+
 A C11 HTTP server for the campus carpool project. It stores accounts, rides, memberships, invitations, reports and notifications in SQLite. The frontend communicates with it through JSON requests.
 
-Current update: [Week 4 joining and ride states](docs/Week4.md). This update builds on the existing backend and includes fixes and additional tests.
+Previous update: [Matching acceptance and eligibility, 2026-11-18](docs/Progress_2026-11-18.md).
+Run instructions: [Run_2026-11-18.md](docs/Run_2026-11-18.md).
+Includes [Week 5 notifications, privacy and administration](docs/Week5.md).
+Includes [database migrations, 2026-11-11](docs/Migrations.md).
+This continues the [Week 4 joining and ride states](docs/Week4.md) code.
+See [Week 5 validation and remaining work](docs/Week5.md) and the earlier [acceptance ledger](docs/Progress_2026-11-11.md).
+
+Current update: [Concurrent acceptance, 2026-11-25](docs/Progress_2026-11-25.md).
+Run and API example: [Run_2026-11-25.md](docs/Run_2026-11-25.md).
 
 ## Run locally
 
@@ -12,6 +25,7 @@ Use Ubuntu or Ubuntu in WSL. Open a terminal in the extracted project folder.
 sudo apt update
 sudo apt install build-essential libmicrohttpd-dev libsqlite3-dev libjson-c-dev libssl-dev curl
 make
+./build/ride_server --migrate
 ./build/ride_server --create-admin admin
 ./build/ride_server --seed
 ./build/ride_server
