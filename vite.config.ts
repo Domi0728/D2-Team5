@@ -22,7 +22,9 @@ export default defineConfig(({ mode }) => {
 react(),
       tailwindcss(),
       figmaSiteConfiguration(siteConfiguration),
+      figmaPublicDirSync(),
       figmaErrorOverlayReplay(),
+      figmaMissedUpdateReload(),
       figmaReactRefreshBoundaryFallback(),
       figmaMakeKitPlugin({ storiesGlob: '/src/**/*.stories.{ts,tsx,js,jsx}' }),
       figmaLinkedPackageSourcemaps(),
@@ -264,6 +266,70 @@ function figmaErrorOverlayReplay(): Plugin {
 }
 
 /**
+ * Reload a page whose source changed while it was still connecting to HMR.
+ * Vite only delivers an update to sockets that are already open. A preview
+ * iframe that fetched its modules before an edit, but opened its socket after
+ * Vite broadcast that edit, keeps rendering the old code. Each served HTML
+ * page records when it was served; once its socket opens, the page reports
+ * that time, and the server reloads it if a watched file changed since then.
+ * A page that connected before the change receives the normal HMR update.
+ */
+function figmaMissedUpdateReload(): Plugin {
+  const event = 'figma:missed-update-check'
+  const servedAtGlobal = '__FIGMA_HTML_SERVED_AT__'
+  const moduleId = 'virtual:figma-missed-update-check'
+  const resolvedModuleId = '\0' + moduleId
+  let lastChangeAt = 0
+
+  return {
+    name: 'figma-missed-update-reload',
+    apply: 'serve',
+    configureServer(server) {
+      server.watcher.on('all', () => {
+        lastChangeAt = Date.now()
+      })
+      server.ws.on(event, (data: unknown, client) => {
+        const servedAt = (data as { servedAt?: unknown } | null)?.servedAt
+        if (typeof servedAt === 'number' && lastChangeAt >= servedAt) {
+          client.send({ type: 'full-reload', path: '*' })
+        }
+      })
+    },
+    resolveId(id) {
+      return id === moduleId ? resolvedModuleId : undefined
+    },
+    load(id) {
+      if (id !== resolvedModuleId) return undefined
+      // Vite's client queues this message until the HMR socket opens.
+      return `const servedAt = window[${JSON.stringify(servedAtGlobal)}]
+if (import.meta.hot && typeof servedAt === 'number') {
+  import.meta.hot.send(${JSON.stringify(event)}, { servedAt })
+}
+`
+    },
+    transformIndexHtml: {
+      // Run before Vite's own HTML transform so it serves the inline module.
+      order: 'pre',
+      handler() {
+        return [
+          {
+            tag: 'script',
+            children: `window[${JSON.stringify(servedAtGlobal)}] = ${Date.now()}`,
+            injectTo: 'head-prepend',
+          },
+          {
+            tag: 'script',
+            attrs: { type: 'module' },
+            children: `import ${JSON.stringify(moduleId)}`,
+            injectTo: 'head',
+          },
+        ]
+      },
+    },
+  }
+}
+
+/**
  * Reload when a module that previously defined a React Refresh boundary stops
  * defining one. This happens when an agent moves a component into a new file
  * and replaces the old module with a re-export:
@@ -446,6 +512,95 @@ function figmaLinkedPackageSourcemaps(): Plugin {
       })
       delete map.sourceRoot
       return { code: code.replace(sourceMappingUrl, ''), map }
+    },
+  }
+}
+
+/**
+ * Reconciles files newly written into `public/` subdirectories when chokidar/inotify
+ * misses an `add` event during rapid `mkdir && cp` sequences. Without this, Vite's
+ * in-memory `publicFiles` index omits the file and falls through to SPA `index.html`.
+ */
+function figmaPublicDirSync(): Plugin {
+  return {
+    name: 'figma-public-dir-sync',
+    apply: 'serve',
+    configureServer(server) {
+      const publicDir = server.config.publicDir
+      if (!publicDir) return
+      const resolvedPublicDir = path.resolve(publicDir)
+      const base = server.config.base || '/'
+      const seenFiles = new Set<string>()
+      const inFlightSyncs = new Map<string, Promise<void>>()
+
+      function seedExisting(dir: string) {
+        try {
+          for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+            const full = path.join(dir, entry.name)
+            if (entry.isDirectory()) {
+              seedExisting(full)
+            } else if (entry.isFile()) {
+              seenFiles.add(full)
+            }
+          }
+        } catch {}
+      }
+      seedExisting(resolvedPublicDir)
+
+      const onAdd = (file: string) => {
+        const resolved = path.resolve(file)
+        if (resolved.startsWith(resolvedPublicDir + path.sep)) {
+          seenFiles.add(resolved)
+        }
+      }
+      server.watcher.on('add', onAdd)
+      server.watcher.on('unlink', (file: string) => {
+        seenFiles.delete(path.resolve(file))
+      })
+
+      server.middlewares.use(async (req, _res, next) => {
+        if (req.method !== 'GET' && req.method !== 'HEAD') return next()
+        const rawUrl = req.url?.split('?')[0]
+        if (!rawUrl || !rawUrl.startsWith(base)) return next()
+        let relPath: string
+        try {
+          relPath = decodeURIComponent(rawUrl.slice(base.length))
+        } catch {
+          return next()
+        }
+        if (!relPath || relPath.endsWith('/')) return next()
+        const candidate = path.resolve(resolvedPublicDir, relPath)
+        if (!candidate.startsWith(resolvedPublicDir + path.sep)) return next()
+        if (seenFiles.has(candidate)) return next()
+
+        try {
+          if (fs.statSync(candidate).isFile()) {
+            let sync = inFlightSyncs.get(candidate)
+            if (!sync) {
+              // Invoke watcher `add` listeners directly and await their promises so
+              // Vite's async onFileAddUnlink finishes updating publicFiles before
+              // servePublicMiddleware runs, and only cache in seenFiles afterward.
+              const listeners = server.watcher
+                .listeners('add')
+                .filter((fn) => fn !== onAdd)
+              sync = Promise.allSettled(
+                listeners.map((fn) =>
+                  (fn as (file: string) => unknown)(candidate),
+                ),
+              )
+                .then(() => {
+                  seenFiles.add(candidate)
+                })
+                .finally(() => {
+                  inFlightSyncs.delete(candidate)
+                })
+              inFlightSyncs.set(candidate, sync)
+            }
+            await sync
+          }
+        } catch {}
+        next()
+      })
     },
   }
 }
